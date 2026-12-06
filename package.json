@@ -1,6 +1,6 @@
 {
   "name": "office-csv-editor-viewer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "View and edit CSV files, LibreOffice spreadsheets (.ods) and Writer documents (.odt).",
   "main": "main.js",
   "license": "MIT",

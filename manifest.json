@@ -1,8 +1,8 @@
 {
   "id": "office-csv-editor-viewer",
   "name": "LibreOffice-CSV-Editor-Viewer",
-  "version": "0.1.1",
-  "minAppVersion": "1.5.0",
+  "version": "0.1.2",
+  "minAppVersion": "1.6.6",
   "description": "View and edit CSV files, LibreOffice spreadsheets (.ods) and Writer documents (.odt).",
   "author": "Valerian",
   "authorUrl": "https://github.com/Valerian-arch",
