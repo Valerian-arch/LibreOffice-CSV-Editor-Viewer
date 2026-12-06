@@ -1,8 +1,8 @@
-# LibreOffice CSV Editor/Viewer
+# LibreOffice-CSV-Editor-Viewer
 
 An Obsidian plugin for viewing and editing CSV files, LibreOffice spreadsheets (`.ods`) and LibreOffice Writer documents (`.odt`) without leaving your vault.
 
-**Status:** early release (0.1.0). Desktop only. Microsoft Office formats are not planned.
+**Status:** early release (0.1.1). Desktop only. Microsoft Office formats are not planned.
 
 ## Features
 
