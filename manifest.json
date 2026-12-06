@@ -1,0 +1,10 @@
+{
+  "id": "office-csv-editor-viewer",
+  "name": "LibreOffice CSV Editor/Viewer",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "View and edit CSV files, LibreOffice spreadsheets (.ods) and Writer documents (.odt) inside Obsidian.",
+  "author": "Valerian",
+  "authorUrl": "",
+  "isDesktopOnly": true
+}

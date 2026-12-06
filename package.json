@@ -1,0 +1,21 @@
+{
+  "name": "office-csv-editor-viewer",
+  "version": "0.1.0",
+  "description": "View and edit CSV files, LibreOffice spreadsheets (.ods) and Writer documents (.odt) inside Obsidian.",
+  "main": "main.js",
+  "license": "MIT",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "esbuild": "^0.25.0",
+    "obsidian": "latest",
+    "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3"
+  }
+}
