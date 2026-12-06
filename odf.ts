@@ -12,7 +12,68 @@ export const NS = {
   text: "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
   style: "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
   fo: "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+  number: "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0",
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cell formatting (bold, italic, colors, number formats)
+// ---------------------------------------------------------------------------------------------------------------
+
+/** "other" is a number format from the file that the editor doesn't offer; it is kept as it is. */
+export type NumFormat = "general" | "number2" | "percent" | "currency" | "other";
+
+export interface CellFormat {
+  bold: boolean;
+  italic: boolean;
+  /** #rrggbb, or null for the default color. */
+  color: string | null;
+  /** #rrggbb, or null for no fill. */
+  bg: string | null;
+  num: NumFormat;
+}
+
+const PLAIN: CellFormat = { bold: false, italic: false, color: null, bg: null, num: "general" };
+
+export function normalizeFormat(f: Partial<CellFormat> | null | undefined): CellFormat {
+  return { ...PLAIN, ...(f ?? {}) };
+}
+
+export function sameFormat(a: Partial<CellFormat> | null, b: Partial<CellFormat> | null): boolean {
+  const x = normalizeFormat(a);
+  const y = normalizeFormat(b);
+  return (
+    x.bold === y.bold &&
+    x.italic === y.italic &&
+    (x.color ?? "").toLowerCase() === (y.color ?? "").toLowerCase() &&
+    (x.bg ?? "").toLowerCase() === (y.bg ?? "").toLowerCase() &&
+    x.num === y.num
+  );
+}
+
+function fixed2(n: number): string {
+  return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/** How a value is shown in its number format. Text and booleans are shown as they are. */
+export function displayValue(value: SheetCell, f: Partial<CellFormat> | null): string {
+  if (typeof value !== "number") return String(value);
+  switch (normalizeFormat(f).num) {
+    case "number2":
+      return fixed2(value);
+    case "percent":
+      return `${parseFloat((value * 100).toFixed(4))}%`;
+    case "currency":
+      return value < 0 ? `-$${fixed2(-value)}` : `$${fixed2(value)}`;
+    default:
+      return String(value);
+  }
+}
+
+/** The text used while editing a value, which reads back to the same value (percent cells keep their % sign). */
+export function editValue(value: SheetCell, f: Partial<CellFormat> | null): string {
+  if (typeof value === "number" && normalizeFormat(f).num === "percent") return `${parseFloat((value * 100).toFixed(10))}%`;
+  return String(value);
+}
 
 export type OdfFiles = Record<string, Uint8Array>;
 
@@ -162,6 +223,8 @@ export interface SheetModel {
   rowHeights: (number | null)[];
   /** True for cells whose text wraps. Written back only if changed. */
   wraps: boolean[][];
+  /** Each cell's formatting (null = plain). Written back only if changed. */
+  formats: (CellFormat | null)[][];
 }
 
 /** Table rows, including rows inside header and row groups, in document order. */
@@ -209,7 +272,7 @@ function styleWidthsIn(doc: Document): Map<string, number> {
   const map = new Map<string, number>();
   const styles = doc.getElementsByTagNameNS(NS.style, "style");
   for (let i = 0; i < styles.length; i++) {
-    const style = styles[i] as Element;
+    const style = styles[i];
     const name = style.getAttributeNS(NS.style, "name");
     if (!name) continue;
     const props = style.getElementsByTagNameNS(NS.style, "table-column-properties")[0] as Element | undefined;
@@ -237,7 +300,7 @@ function expandColumns(table: Element, limit: number): Element[] {
 
 /** The width in pixels of each of the first count columns (null where the file sets no width). */
 export function columnWidths(table: Element, count: number): (number | null)[] {
-  const sw = styleWidthsIn(table.ownerDocument as Document);
+  const sw = styleWidthsIn(table.ownerDocument);
   const widths: (number | null)[] = expandColumns(table, count).map((el) => {
     const style = el.getAttributeNS(NS.table, "style-name");
     return style ? sw.get(style) ?? null : null;
@@ -317,7 +380,7 @@ function styleRowHeightsIn(doc: Document): Map<string, number> {
   const map = new Map<string, number>();
   const styles = doc.getElementsByTagNameNS(NS.style, "style");
   for (let i = 0; i < styles.length; i++) {
-    const style = styles[i] as Element;
+    const style = styles[i];
     const name = style.getAttributeNS(NS.style, "name");
     if (!name) continue;
     const props = style.getElementsByTagNameNS(NS.style, "table-row-properties")[0] as Element | undefined;
@@ -376,7 +439,7 @@ function wrappedStyleNames(doc: Document): Set<string> {
   const set = new Set<string>();
   const styles = doc.getElementsByTagNameNS(NS.style, "style");
   for (let i = 0; i < styles.length; i++) {
-    const style = styles[i] as Element;
+    const style = styles[i];
     const name = style.getAttributeNS(NS.style, "name");
     if (!name) continue;
     const props = style.getElementsByTagNameNS(NS.style, "table-cell-properties")[0] as Element | undefined;
@@ -388,10 +451,169 @@ function wrappedStyleNames(doc: Document): Set<string> {
 function findStyle(doc: Document, name: string): Element | null {
   const styles = doc.getElementsByTagNameNS(NS.style, "style");
   for (let i = 0; i < styles.length; i++) {
-    const style = styles[i] as Element;
+    const style = styles[i];
     if (style.getAttributeNS(NS.style, "name") === name) return style;
   }
   return null;
+}
+
+function automaticStyles(doc: Document): Element {
+  const automatic = doc.getElementsByTagNameNS(NS.office, "automatic-styles")[0];
+  if (!automatic) throw new Error("This file has no automatic styles section.");
+  return automatic;
+}
+
+/** A data (number) style by name, from the automatic styles. */
+function findDataStyle(doc: Document, name: string): Element | null {
+  const auto = doc.getElementsByTagNameNS(NS.office, "automatic-styles")[0];
+  if (!auto) return null;
+  for (const el of elementChildren(auto)) {
+    if (el.namespaceURI === NS.number && el.getAttributeNS(NS.style, "name") === name) return el;
+  }
+  return null;
+}
+
+function numFormatOf(doc: Document, dataStyle: string | null): NumFormat {
+  if (!dataStyle) return "general";
+  const el = findDataStyle(doc, dataStyle);
+  if (!el) return "other";
+  if (el.localName === "percentage-style") return "percent";
+  if (el.localName === "currency-style") return "currency";
+  if (el.localName === "number-style") {
+    const number = el.getElementsByTagNameNS(NS.number, "number")[0];
+    if (number && number.getAttributeNS(NS.number, "decimal-places") === "2" && elementChildren(el).length === 1) return "number2";
+  }
+  return "other";
+}
+
+function hexOrNull(value: string | null): string | null {
+  return value && /^#[0-9a-fA-F]{6}$/.test(value) ? value.toLowerCase() : null;
+}
+
+/** The formatting a cell has in the file. */
+export function cellFormatOf(doc: Document, cell: Element | null, cache?: Map<string, CellFormat>): CellFormat {
+  const name = cell?.getAttributeNS(NS.table, "style-name") || "";
+  if (!name) return normalizeFormat(null);
+  const known = cache?.get(name);
+  if (known) return known;
+  const style = findStyle(doc, name);
+  const f = normalizeFormat(null);
+  if (style) {
+    const text = style.getElementsByTagNameNS(NS.style, "text-properties")[0];
+    if (text) {
+      const weight = text.getAttributeNS(NS.fo, "font-weight");
+      f.bold = weight === "bold" || (!!weight && /^\d+$/.test(weight) && parseInt(weight, 10) >= 600);
+      const fstyle = text.getAttributeNS(NS.fo, "font-style");
+      f.italic = fstyle === "italic" || fstyle === "oblique";
+      f.color = hexOrNull(text.getAttributeNS(NS.fo, "color"));
+    }
+    const cellProps = style.getElementsByTagNameNS(NS.style, "table-cell-properties")[0];
+    if (cellProps) f.bg = hexOrNull(cellProps.getAttributeNS(NS.fo, "background-color"));
+    f.num = numFormatOf(doc, style.getAttributeNS(NS.style, "data-style-name"));
+  }
+  cache?.set(name, f);
+  return f;
+}
+
+/** Adds (once) the data style for one of the editor's number formats, and returns its name. */
+function ensureDataStyle(doc: Document, num: NumFormat): string | null {
+  const names: Partial<Record<NumFormat, string>> = { number2: "ocsvN2", percent: "ocsvNP", currency: "ocsvNC" };
+  const name = names[num];
+  if (!name) return null;
+  if (findDataStyle(doc, name)) return name;
+  const tag = num === "percent" ? "number:percentage-style" : num === "currency" ? "number:currency-style" : "number:number-style";
+  const style = doc.createElementNS(NS.number, tag);
+  style.setAttributeNS(NS.style, "style:name", name);
+  if (num === "currency") {
+    const symbol = doc.createElementNS(NS.number, "number:currency-symbol");
+    symbol.setAttributeNS(NS.number, "number:language", "en");
+    symbol.setAttributeNS(NS.number, "number:country", "US");
+    symbol.appendChild(doc.createTextNode("$"));
+    style.appendChild(symbol);
+  }
+  const number = doc.createElementNS(NS.number, "number:number");
+  const places = num === "percent" ? "0" : "2";
+  number.setAttributeNS(NS.number, "number:decimal-places", places);
+  number.setAttributeNS(NS.number, "number:min-decimal-places", places);
+  number.setAttributeNS(NS.number, "number:min-integer-digits", "1");
+  if (num !== "percent") number.setAttributeNS(NS.number, "number:grouping", "true");
+  style.appendChild(number);
+  if (num === "percent") {
+    const pct = doc.createElementNS(NS.number, "number:text");
+    pct.appendChild(doc.createTextNode("%"));
+    style.appendChild(pct);
+  }
+  automaticStyles(doc).appendChild(style);
+  return name;
+}
+
+const formatStyleNames = new WeakMap<Document, Map<string, string>>();
+
+/**
+ * Gives a cell the wanted formatting by switching it to a copy of its current style with the changes made.
+ * Number cells also get the matching value type, and their shown text is updated.
+ */
+function applyCellFormat(doc: Document, cell: Element, f: CellFormat): void {
+  const base = cell.getAttributeNS(NS.table, "style-name") || "";
+  const key = `${base}|${f.bold}|${f.italic}|${f.color}|${f.bg}|${f.num}`;
+  let cache = formatStyleNames.get(doc);
+  if (!cache) {
+    cache = new Map();
+    formatStyleNames.set(doc, cache);
+  }
+  let name = cache.get(key);
+  if (!name) {
+    let n = cache.size + 1;
+    while (findStyle(doc, `ocsvfmt${n}`)) n++;
+    name = `ocsvfmt${n}`;
+    const src = base ? findStyle(doc, base) : null;
+    const style = src ? (src.cloneNode(true) as Element) : doc.createElementNS(NS.style, "style:style");
+    style.setAttributeNS(NS.style, "style:name", name);
+    if (!src) style.setAttributeNS(NS.style, "style:family", "table-cell");
+    const child = (local: string): Element => {
+      let el = style.getElementsByTagNameNS(NS.style, local)[0];
+      if (!el) {
+        el = doc.createElementNS(NS.style, `style:${local}`);
+        style.appendChild(el);
+      }
+      return el;
+    };
+    const cellProps = child("table-cell-properties");
+    cellProps.setAttributeNS(NS.fo, "fo:background-color", f.bg ?? "transparent");
+    const text = child("text-properties");
+    for (const [ns, q] of [
+      [NS.fo, "fo:font-weight"],
+      [NS.style, "style:font-weight-asian"],
+      [NS.style, "style:font-weight-complex"],
+    ]) text.setAttributeNS(ns, q, f.bold ? "bold" : "normal");
+    for (const [ns, q] of [
+      [NS.fo, "fo:font-style"],
+      [NS.style, "style:font-style-asian"],
+      [NS.style, "style:font-style-complex"],
+    ]) text.setAttributeNS(ns, q, f.italic ? "italic" : "normal");
+    if (f.color) text.setAttributeNS(NS.fo, "fo:color", f.color);
+    else text.removeAttributeNS(NS.fo, "color");
+    if (f.num !== "other") {
+      const data = ensureDataStyle(doc, f.num);
+      if (data) style.setAttributeNS(NS.style, "style:data-style-name", data);
+      else style.removeAttributeNS(NS.style, "data-style-name");
+    }
+    automaticStyles(doc).appendChild(style);
+    cache.set(key, name);
+  }
+  cell.setAttributeNS(NS.table, "table:style-name", name);
+
+  const value = cellValue(cell);
+  if (typeof value === "number" && f.num !== "other") {
+    const type = f.num === "percent" ? "percentage" : f.num === "currency" ? "currency" : "float";
+    cell.setAttributeNS(NS.office, "office:value-type", type);
+    if (type === "currency") cell.setAttributeNS(NS.office, "office:currency", "USD");
+    else cell.removeAttributeNS(NS.office, "currency");
+    if (cell.getAttributeNS(NS.table, "formula") === null) {
+      while (cell.firstChild) cell.removeChild(cell.firstChild);
+      appendParagraph(doc, cell, displayValue(value, f));
+    }
+  }
 }
 
 /**
@@ -404,9 +626,22 @@ function setCellWrap(doc: Document, cell: Element, wrap: boolean): void {
   if (wrap === wrapped) return;
   const prefix = "ocsvwrap-";
   if (!wrap) {
-    const base = current !== null && current.indexOf(prefix) === 0 ? current.slice(prefix.length) : "";
-    if (base) cell.setAttributeNS(NS.table, "table:style-name", base);
-    else cell.removeAttributeNS(NS.table, "style-name");
+    if (current !== null && current.indexOf(prefix) === 0) {
+      const base = current.slice(prefix.length);
+      if (base) cell.setAttributeNS(NS.table, "table:style-name", base);
+      else cell.removeAttributeNS(NS.table, "style-name");
+      return;
+    }
+    // A wrapping style from the file (or from formatting): use a copy with wrapping turned off.
+    const name = `ocsvnowrap-${current ?? ""}`;
+    if (!findStyle(doc, name) && current) {
+      const style = (findStyle(doc, current) as Element).cloneNode(true) as Element;
+      style.setAttributeNS(NS.style, "style:name", name);
+      const props = style.getElementsByTagNameNS(NS.style, "table-cell-properties")[0];
+      if (props) props.setAttributeNS(NS.fo, "fo:wrap-option", "no-wrap");
+      automaticStyles(doc).appendChild(style);
+    }
+    cell.setAttributeNS(NS.table, "table:style-name", name);
     return;
   }
   const name = prefix + (current ?? "");
@@ -458,13 +693,16 @@ export function readSheet(name: string, table: Element, registry: ElementRegistr
   const rowRefs: (number | null)[] = [];
   const rowHeights: (number | null)[] = [];
   const wraps: boolean[][] = [];
-  const wrapStyles = wrappedStyleNames(table.ownerDocument as Document);
-  const heightMap = styleRowHeightsIn(table.ownerDocument as Document);
+  const formats: (CellFormat | null)[][] = [];
+  const formatCache = new Map<string, CellFormat>();
+  const wrapStyles = wrappedStyleNames(table.ownerDocument);
+  const heightMap = styleRowHeightsIn(table.ownerDocument);
   for (const row of consumed) {
     const reps = Math.min(intAttr(row, NS.table, "number-rows-repeated", 1), 10000);
     const values: SheetCell[] = new Array<SheetCell>(width).fill("");
     const refs: (number | null)[] = new Array<number | null>(width).fill(null);
     const wrapRow: boolean[] = new Array<boolean>(width).fill(false);
+    const formatRow: (CellFormat | null)[] = new Array<CellFormat | null>(width).fill(null);
     let col = 0;
     for (const cell of cellElements(row)) {
       const colReps = intAttr(cell, NS.table, "number-columns-repeated", 1);
@@ -473,6 +711,8 @@ export function readSheet(name: string, table: Element, registry: ElementRegistr
         refs[col] = registry.add(cell);
         wrapRow[col] = !!cell.getAttributeNS(NS.table, "style-name") && wrapStyles.has(cell.getAttributeNS(NS.table, "style-name") as string);
         if (cell.getAttributeNS(NS.table, "formula") !== null) hasFormulas = true;
+        const fmt = cellFormatOf(table.ownerDocument, cell, formatCache);
+        formatRow[col] = sameFormat(fmt, null) ? null : fmt;
       }
       if (col >= width) break;
     }
@@ -483,6 +723,7 @@ export function readSheet(name: string, table: Element, registry: ElementRegistr
       rowRefs.push(rowId);
       rowHeights.push(heightOf(row, heightMap));
       wraps.push([...wrapRow]);
+      formats.push([...formatRow]);
     }
   }
   if (rows.length === 0) {
@@ -491,10 +732,11 @@ export function readSheet(name: string, table: Element, registry: ElementRegistr
     rowRefs.push(null);
     rowHeights.push(null);
     wraps.push(new Array<boolean>(width).fill(false));
+    formats.push(new Array<CellFormat | null>(width).fill(null));
   }
 
   const colWidths = columnWidths(table, width);
-  return { name, table, rows, cellRefs, rowRefs, consumed, hasFormulas, colWidths, rowHeights, wraps };
+  return { name, table, rows, cellRefs, rowRefs, consumed, hasFormulas, colWidths, rowHeights, wraps, formats };
 }
 
 /** Finds the spreadsheet tables (sheets) in a parsed content.xml. */
@@ -506,7 +748,13 @@ export function findSheetTables(doc: Document): Element[] {
   return childrenOf(spreadsheet, NS.table, "table");
 }
 
-function emitCell(doc: Document, ref: Element | null, value: SheetCell, wrap: boolean): Element {
+function emitCell(doc: Document, ref: Element | null, value: SheetCell, wrap: boolean, format: CellFormat | null): Element {
+  const cell = emitCellValue(doc, ref, value, wrap);
+  if (!sameFormat(format, cellFormatOf(doc, ref))) applyCellFormat(doc, cell, normalizeFormat(format));
+  return cell;
+}
+
+function emitCellValue(doc: Document, ref: Element | null, value: SheetCell, wrap: boolean): Element {
   if (ref && value === cellValue(ref)) {
     // Unchanged: keep the original cell exactly, including its formula and rich text.
     const copy = ref.cloneNode(true) as Element;
@@ -524,9 +772,14 @@ function emitCell(doc: Document, ref: Element | null, value: SheetCell, wrap: bo
   if (value === "") return cell;
 
   if (typeof value === "number") {
-    cell.setAttributeNS(NS.office, "office:value-type", "float");
+    // Keep a percent or currency cell's type when only its number changes.
+    const oldType = ref?.getAttributeNS(NS.office, "value-type") ?? null;
+    const type = oldType === "percentage" || oldType === "currency" ? oldType : "float";
+    cell.setAttributeNS(NS.office, "office:value-type", type);
+    const currency = ref?.getAttributeNS(NS.office, "currency");
+    if (type === "currency" && currency) cell.setAttributeNS(NS.office, "office:currency", currency);
     cell.setAttributeNS(NS.office, "office:value", String(value));
-    appendParagraph(doc, cell, String(value));
+    appendParagraph(doc, cell, displayValue(value, ref ? cellFormatOf(doc, ref) : null));
   } else if (typeof value === "boolean") {
     cell.setAttributeNS(NS.office, "office:value-type", "boolean");
     cell.setAttributeNS(NS.office, "office:boolean-value", value ? "true" : "false");
@@ -564,7 +817,7 @@ export function writeSheet(doc: Document, model: SheetModel, registry: ElementRe
     applyRowHeight(doc, row, rowRef, model.rowHeights[r] ?? null);
     for (let c = 0; c < width; c++) {
       const ref = registry.get(model.cellRefs[r]?.[c] ?? null);
-      row.appendChild(emitCell(doc, ref, values[c] ?? "", model.wraps[r]?.[c] === true));
+      row.appendChild(emitCell(doc, ref, values[c] ?? "", model.wraps[r]?.[c] === true, model.formats?.[r]?.[c] ?? null));
     }
     newRows.push(row);
   });

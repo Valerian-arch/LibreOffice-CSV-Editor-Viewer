@@ -1,10 +1,11 @@
 import { TextFileView } from "obsidian";
 import { GridEditor } from "./grid-editor";
+import { settings } from "./settings";
 
 export const VIEW_TYPE_CSV = "office-csv-editor-viewer-csv";
 
-/** Parses CSV text into rows of fields. Handles quoted fields, escaped quotes and newlines in quotes. */
-export function parseCsv(text: string): string[][] {
+/** Parses delimited text into rows of fields. Handles quoted fields, escaped quotes and newlines in quotes. */
+export function parseCsv(text: string, delimiter = ","): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -25,7 +26,7 @@ export function parseCsv(text: string): string[][] {
       }
     } else if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ",") {
+    } else if (ch === delimiter) {
       row.push(field);
       field = "";
     } else if (ch === "\r") {
@@ -47,22 +48,66 @@ export function parseCsv(text: string): string[][] {
   return rows;
 }
 
-function escapeCsvField(value: string): string {
-  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+/**
+ * Guesses the separator from the first lines: the character among comma, semicolon and tab that appears
+ * most often outside quotes, preferring one that gives the same count on every line.
+ */
+export function detectDelimiter(text: string): string {
+  const candidates = [",", ";", "\t"];
+  const lines: Record<string, number[]> = { ",": [], ";": [], "\t": [] };
+  let counts: Record<string, number> = { ",": 0, ";": 0, "\t": 0 };
+  let inQuotes = false;
+  let lineCount = 0;
+  for (let i = 0; i < text.length && lineCount < 20; i++) {
+    const ch = text[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && ch === "\n") {
+      candidates.forEach((d) => lines[d].push(counts[d]));
+      counts = { ",": 0, ";": 0, "\t": 0 };
+      lineCount++;
+    } else if (!inQuotes && ch in counts) counts[ch]++;
+  }
+  if (lineCount < 20) candidates.forEach((d) => lines[d].push(counts[d]));
+  let best = ",";
+  let bestScore = 0;
+  for (const d of candidates) {
+    const nonEmpty = lines[d].filter((n) => n > 0);
+    if (nonEmpty.length === 0) continue;
+    const consistent = nonEmpty.every((n) => n === nonEmpty[0]);
+    const score = nonEmpty.reduce((a, b) => a + b, 0) * (consistent ? 2 : 1);
+    if (score > bestScore) {
+      best = d;
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
-/** Turns rows back into CSV text using the given line ending and trailing-newline setting. */
-export function serializeCsv(rows: string[][], eol: string, trailingNewline: boolean): string {
-  const body = rows.map((row) => row.map(escapeCsvField).join(",")).join(eol);
+function escapeField(value: string, delimiter: string): string {
+  const needsQuotes = value.includes(delimiter) || /["\r\n]/.test(value);
+  return needsQuotes ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+/** Turns rows back into text using the given separator, line ending and trailing-newline setting. */
+export function serializeCsv(rows: string[][], eol: string, trailingNewline: boolean, delimiter = ","): string {
+  const body = rows.map((row) => row.map((v) => escapeField(v, delimiter)).join(delimiter)).join(eol);
   return trailingNewline && rows.length > 0 ? body + eol : body;
 }
 
-/** CSV files autosave through Obsidian, so every change just asks for a save. */
+/** The separator to use for a file: tabs for .tsv, otherwise the setting (or a guess from the text). */
+export function delimiterFor(extension: string | undefined, text: string): string {
+  if (extension === "tsv") return "\t";
+  return settings.csvDelimiter === "auto" ? detectDelimiter(text) : settings.csvDelimiter;
+}
+
+/** CSV and TSV files autosave through Obsidian, so every change just asks for a save. */
 export class CsvView extends TextFileView {
   private eol = "\n";
   private trailingNewline = false;
+  private delimiter = ",";
   private readonly grid = new GridEditor({
-    headerRow: true,
+    headerRow: () => settings.csvHeaderRow,
+    freezeRowDefault: () => settings.csvFreezeHeader,
     parse: (text: string) => text,
     onChange: () => this.requestSave(),
   });
@@ -75,6 +120,10 @@ export class CsvView extends TextFileView {
     return this.file?.name ?? "CSV";
   }
 
+  getIcon(): string {
+    return "table";
+  }
+
   async onOpen(): Promise<void> {
     this.contentEl.addClass("ocsv-root");
     this.grid.mount(this.contentEl.createDiv());
@@ -85,13 +134,14 @@ export class CsvView extends TextFileView {
   }
 
   getViewData(): string {
-    return serializeCsv(this.grid.rows as string[][], this.eol, this.trailingNewline);
+    return serializeCsv(this.grid.rows as string[][], this.eol, this.trailingNewline, this.delimiter);
   }
 
   setViewData(data: string, _clear: boolean): void {
     this.eol = data.includes("\r\n") ? "\r\n" : "\n";
     this.trailingNewline = data.endsWith("\n");
-    const rows = parseCsv(data);
+    this.delimiter = delimiterFor(this.file?.extension, data);
+    const rows = parseCsv(data, this.delimiter);
     this.grid.setRows(rows.length > 0 ? rows : [[""]]);
     this.grid.render();
   }

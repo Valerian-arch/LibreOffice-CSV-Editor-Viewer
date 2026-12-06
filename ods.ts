@@ -1,7 +1,9 @@
-import { App, FileView, Modal, normalizePath, Notice, setIcon, TFile } from "obsidian";
+import { App, FileView, Menu, Modal, normalizePath, Notice, setIcon, TFile } from "obsidian";
 import { Cell, GridEditor } from "./grid-editor";
 import {
+  CellFormat,
   ElementRegistry,
+  NS,
   findSheetTables,
   OdfFiles,
   packOdf,
@@ -13,6 +15,7 @@ import {
   writeSheet,
   writeXmlPart,
 } from "./odf";
+import { settings } from "./settings";
 
 export const VIEW_TYPE_ODS = "office-csv-editor-viewer-ods";
 
@@ -26,6 +29,9 @@ interface SheetState {
   colWidths: (number | null)[];
   rowHeights: (number | null)[];
   wraps: boolean[][];
+  formats: (CellFormat | null)[][];
+  /** Position of this sheet's table in the original file, or null for a sheet added in the editor. */
+  sourceIndex: number | null;
 }
 
 interface Draft {
@@ -41,9 +47,20 @@ const drafts = new Map<string, Draft>();
 /** Paths with unsaved changes, open or closed. The plugin warns when Obsidian quits while this is not empty. */
 export const unsavedPaths = new Set<string>();
 
-/** Turns text typed into a cell back into a number when it is a plain number, so numbers stay numbers. */
-export function parseCellInput(raw: string): Cell {
-  if (/^-?\d+(\.\d+)?$/.test(raw) && String(Number(raw)) === raw) return Number(raw);
+/**
+ * Turns text typed into a cell back into a number when it is a plain number, so numbers stay numbers.
+ * "50%" becomes 0.5 and "$1,234.50" becomes 1234.5. In a percent cell, a plain 50 also means 50%.
+ */
+export function parseCellInput(raw: string, format?: CellFormat | null): Cell {
+  const text = raw.trim();
+  if (/^-?\d+(\.\d+)?$/.test(text) && String(Number(text)) === text) {
+    const n = Number(text);
+    return format?.num === "percent" ? n / 100 : n;
+  }
+  const pct = /^(-?\d+(?:\.\d+)?)\s*%$/.exec(text);
+  if (pct) return Number(pct[1]) / 100;
+  const money = /^(-)?\$\s*(\d{1,3}(?:,\d{3})*|\d+)(\.\d+)?$/.exec(text);
+  if (money) return Number(`${money[1] ?? ""}${money[2].replace(/,/g, "")}${money[3] ?? ""}`);
   return raw;
 }
 
@@ -57,10 +74,12 @@ export function backupPathFor(file: TFile): string {
 function readStates(files: OdfFiles): SheetState[] {
   const doc = parseXml(readXmlPart(files, "content.xml"));
   const registry = new ElementRegistry();
-  return findSheetTables(doc).map((table) => {
-    const name = table.getAttributeNS("urn:oasis:names:tc:opendocument:xmlns:table:1.0", "name") ?? "Sheet";
+  return findSheetTables(doc).map((table, index) => {
+    const name = table.getAttributeNS(NS.table, "name") ?? "Sheet";
     const model = readSheet(name, table, registry);
     return {
+      formats: model.formats,
+      sourceIndex: index,
       name,
       rows: model.rows,
       cellRefs: model.cellRefs,
@@ -98,6 +117,68 @@ export class ConfirmModal extends Modal {
   }
 }
 
+/** Asks for a line of text, such as a sheet name or a link address. */
+export class PromptModal extends Modal {
+  constructor(
+    app: App,
+    private readonly title: string,
+    private readonly initial: string,
+    private readonly onSubmit: (value: string) => void,
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.titleEl.setText(this.title);
+    const input = this.contentEl.createEl("input", { type: "text", cls: "ocsv-prompt-input" });
+    input.value = this.initial;
+    const submit = () => {
+      this.close();
+      this.onSubmit(input.value);
+    };
+    input.addEventListener("keydown", (evt: KeyboardEvent) => {
+      if (evt.key === "Enter") {
+        evt.preventDefault();
+        submit();
+      }
+    });
+    const buttons = this.contentEl.createDiv({ cls: "modal-button-container" });
+    buttons.createEl("button", { text: "Cancel" }).addEventListener("click", () => this.close());
+    buttons.createEl("button", { text: "OK", cls: "mod-cta" }).addEventListener("click", submit);
+    window.setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 0);
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+/** True when any formula in the file refers to the sheet by name. */
+function sheetUsedInFormulas(contentXml: string, name: string): boolean {
+  const escaped = name.replace(/&/g, "&amp;").replace(/'/g, "&apos;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  const re = /table:formula="([^"]*)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(contentXml)) !== null) {
+    const f = m[1];
+    if (f.includes(`$${escaped}.`) || f.includes(`[${escaped}.`) || f.includes(`&apos;${escaped}&apos;.`) || f.includes(`'${name}'.`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Checks a new sheet name. Returns a message, or null when the name is fine. */
+function sheetNameProblem(name: string, others: string[]): string | null {
+  if (name.trim() === "") return "A sheet name can't be empty.";
+  if (/[\[\]*?:\/\\]/.test(name)) return "A sheet name can't contain [ ] * ? : / or \\.";
+  if (name.startsWith("'") || name.endsWith("'")) return "A sheet name can't start or end with an apostrophe.";
+  if (others.some((o) => o.toLowerCase() === name.toLowerCase())) return "Another sheet already has that name.";
+  return null;
+}
+
 /**
  * Viewer and editor for .ods (LibreOffice Calc) files.
  * Only the cells you change are rewritten on save; formulas and formatting in the rest of the file are kept.
@@ -117,9 +198,11 @@ export class OdsView extends FileView {
   private gridBox: HTMLElement | null = null;
   private tabsBox: HTMLElement | null = null;
   private loadedFile: TFile | null = null;
+  private dirtySince = 0;
 
   private readonly grid = new GridEditor({
-    headerRow: false,
+    headerRow: () => false,
+    formatting: true,
     parse: parseCellInput,
     onChange: () => this.markDirty(),
     extraTools: (toolbar) => this.buildFileTools(toolbar),
@@ -150,6 +233,14 @@ export class OdsView extends FileView {
         void this.save();
       }
     });
+    this.registerInterval(window.setInterval(() => this.autoSave(), 15000));
+  }
+
+  /** Saves when auto-save is on and the oldest unsaved change is old enough. */
+  private autoSave(): void {
+    const minutes = settings.autoSaveMinutes;
+    if (minutes <= 0 || !this.dirty || this.saving || this.dirtySince === 0) return;
+    if (Date.now() - this.dirtySince >= minutes * 60000) void this.save();
   }
 
   async onClose(): Promise<void> {
@@ -220,7 +311,7 @@ export class OdsView extends FileView {
   private showSheet(index: number): void {
     this.activeSheet = Math.min(Math.max(index, 0), this.states.length - 1);
     const state = this.states[this.activeSheet];
-    this.grid.setRows(state.rows, state.cellRefs, state.rowRefs, state.colWidths, state.rowHeights, state.wraps);
+    this.grid.setRows(state.rows, state.cellRefs, state.rowRefs, state.colWidths, state.rowHeights, state.wraps, state.formats);
     this.renderSheet();
   }
 
@@ -239,6 +330,7 @@ export class OdsView extends FileView {
     state.colWidths = this.grid.colWidths;
     state.rowHeights = this.grid.rowHeights;
     state.wraps = this.grid.wraps;
+    state.formats = this.grid.formats;
   }
 
   private switchSheet(index: number): void {
@@ -249,10 +341,92 @@ export class OdsView extends FileView {
   private renderSheet(): void {
     this.grid.render();
     this.tabsBox?.empty();
+    const box = this.tabsBox;
+    if (!box) return;
     this.states.forEach((state, i) => {
-      const tab = this.tabsBox?.createEl("button", { text: state.name, cls: i === this.activeSheet ? "is-active" : "" });
-      tab?.addEventListener("click", () => this.switchSheet(i));
+      const tab = box.createEl("button", {
+        text: state.name,
+        cls: i === this.activeSheet ? "is-active" : "",
+        attr: { title: "Right-click to rename or delete" },
+      });
+      tab.addEventListener("click", () => this.switchSheet(i));
+      tab.addEventListener("contextmenu", (evt: MouseEvent) => {
+        evt.preventDefault();
+        const menu = new Menu();
+        menu.addItem((item) => item.setTitle("Rename sheet").setIcon("pencil").onClick(() => this.renameSheet(i)));
+        menu.addItem((item) =>
+          item
+            .setTitle("Delete sheet")
+            .setIcon("trash-2")
+            .setDisabled(this.states.length < 2)
+            .onClick(() => this.confirmDeleteSheet(i)),
+        );
+        menu.showAtMouseEvent(evt);
+      });
     });
+    const add = box.createEl("button", { cls: "ocsv-tool", attr: { title: "Add a sheet", "aria-label": "Add a sheet" } });
+    setIcon(add, "plus");
+    add.addEventListener("click", () => this.addSheet());
+  }
+
+  /** Blocks renaming or deleting a sheet that formulas refer to, since they would break. */
+  private sheetLocked(index: number): boolean {
+    const state = this.states[index];
+    if (!state || state.sourceIndex === null || !this.base) return false;
+    if (sheetUsedInFormulas(readXmlPart(this.base, "content.xml"), state.name)) {
+      new Notice(`Formulas refer to "${state.name}", so it can't be renamed or deleted here. Use LibreOffice for this sheet.`);
+      return true;
+    }
+    return false;
+  }
+
+  private addSheet(): void {
+    this.commitActiveSheet();
+    const names = this.states.map((s) => s.name);
+    let n = this.states.length + 1;
+    while (names.some((name) => name.toLowerCase() === `sheet${n}`)) n++;
+    this.states.push({
+      name: `Sheet${n}`,
+      rows: [[""]],
+      cellRefs: [[null]],
+      rowRefs: [null],
+      hasFormulas: false,
+      colWidths: [],
+      rowHeights: [],
+      wraps: [[false]],
+      formats: [[null]],
+      sourceIndex: null,
+    });
+    this.markDirty();
+    this.showSheet(this.states.length - 1);
+  }
+
+  private renameSheet(index: number): void {
+    if (this.sheetLocked(index)) return;
+    const state = this.states[index];
+    new PromptModal(this.app, "Rename sheet", state.name, (value) => {
+      const name = value.trim();
+      if (name === state.name) return;
+      const problem = sheetNameProblem(name, this.states.filter((_s, i) => i !== index).map((s) => s.name));
+      if (problem) {
+        new Notice(problem);
+        return;
+      }
+      state.name = name;
+      this.markDirty();
+      this.renderSheet();
+    }).open();
+  }
+
+  private confirmDeleteSheet(index: number): void {
+    if (this.states.length < 2 || this.sheetLocked(index)) return;
+    const state = this.states[index];
+    new ConfirmModal(this.app, `Delete the sheet "${state.name}"? It is removed from the file when you save.`, "Delete", () => {
+      this.commitActiveSheet();
+      this.states.splice(index, 1);
+      this.markDirty();
+      this.showSheet(Math.min(this.activeSheet >= index ? this.activeSheet - 1 : this.activeSheet, this.states.length - 1));
+    }).open();
   }
 
   /** Save and Discard at the start of the grid toolbar. Rebuilt with the grid. */
@@ -282,6 +456,7 @@ export class OdsView extends FileView {
   }
 
   private markDirty(): void {
+    if (!this.dirty) this.dirtySince = Date.now();
     this.dirty = true;
     if (this.file) unsavedPaths.add(this.file.path);
     this.updateFileButtons();
@@ -304,22 +479,59 @@ export class OdsView extends FileView {
     await this.onLoadFile(file);
   }
 
-  /** Builds the new file: every sheet is rewritten from the grid state, everything else is copied as it was. */
+  /**
+   * Builds the new file. Every sheet is rewritten from its grid state, in the order of the tabs.
+   * Renamed sheets get their new name, added sheets get a new table, and deleted sheets are left out.
+   * Everything else in the file is copied as it was.
+   */
   private buildNewFile(): ArrayBuffer {
     if (!this.base) throw new Error("No file is open.");
     const files: OdfFiles = { ...this.base };
     const doc = parseXml(readXmlPart(this.base, "content.xml"));
     const registry = new ElementRegistry();
     const tables = findSheetTables(doc);
-    tables.forEach((table, i) => {
-      const state = this.states[i];
-      const fresh = readSheet(state.name, table, registry);
+    // Read every original sheet in file order first, so the registry ids match the ones the grid holds.
+    const models = tables.map((table) => readSheet(table.getAttributeNS(NS.table, "name") ?? "Sheet", table, registry));
+    const parent = tables[0]?.parentNode ?? null;
+    const after = tables.length > 0 ? tables[tables.length - 1].nextSibling : null;
+    const ordered: Element[] = [];
+
+    for (const state of this.states) {
+      let model;
+      if (state.sourceIndex !== null && models[state.sourceIndex]) {
+        model = models[state.sourceIndex];
+      } else {
+        const table = doc.createElementNS(NS.table, "table:table");
+        const look = tables[0]?.getAttributeNS(NS.table, "style-name");
+        if (look) table.setAttributeNS(NS.table, "table:style-name", look);
+        table.appendChild(doc.createElementNS(NS.table, "table:table-column"));
+        const row = doc.createElementNS(NS.table, "table:table-row");
+        row.appendChild(doc.createElementNS(NS.table, "table:table-cell"));
+        table.appendChild(row);
+        model = readSheet(state.name, table, registry);
+      }
       writeSheet(
         doc,
-        { ...fresh, rows: state.rows, cellRefs: state.cellRefs, rowRefs: state.rowRefs, colWidths: state.colWidths, rowHeights: state.rowHeights, wraps: state.wraps },
+        {
+          ...model,
+          rows: state.rows,
+          cellRefs: state.cellRefs,
+          rowRefs: state.rowRefs,
+          colWidths: state.colWidths,
+          rowHeights: state.rowHeights,
+          wraps: state.wraps,
+          formats: state.formats,
+        },
         registry,
       );
-    });
+      model.table.setAttributeNS(NS.table, "table:name", state.name);
+      ordered.push(model.table);
+    }
+
+    if (parent) {
+      for (const table of tables) parent.removeChild(table);
+      for (const table of ordered) parent.insertBefore(table, after);
+    }
     writeXmlPart(files, "content.xml", serializeXml(doc));
     return packOdf(files);
   }
@@ -371,6 +583,7 @@ export class OdsView extends FileView {
       drafts.delete(file.path);
       unsavedPaths.delete(file.path);
       this.dirty = false;
+      this.dirtySince = 0;
       // Reload from the saved file so the grid's references match the new content.
       this.loadBytes(newBytes);
       this.showSheet(this.activeSheet);

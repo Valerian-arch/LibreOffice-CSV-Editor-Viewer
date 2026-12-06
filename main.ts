@@ -4,11 +4,18 @@ import blankOdt from "./templates/blank.odt";
 import { CsvView, VIEW_TYPE_CSV } from "./csv";
 import { OdsView, unsavedPaths, VIEW_TYPE_ODS } from "./ods";
 import { OdtView, VIEW_TYPE_ODT } from "./odt-view";
+import { registerEmbeds } from "./embed";
+import { FileSearchModal } from "./search";
+import { applyFontSize, DEFAULT_SETTINGS, OcsvSettings, OcsvSettingTab, settings } from "./settings";
 
 export default class LibreOfficeCsvEditorViewerPlugin extends Plugin {
   async onload() {
+    Object.assign(settings, DEFAULT_SETTINGS, ((await this.loadData()) ?? {}) as Partial<OcsvSettings>);
+    applyFontSize();
+    this.addSettingTab(new OcsvSettingTab(this.app, this));
+
     this.registerView(VIEW_TYPE_CSV, (leaf: WorkspaceLeaf) => new CsvView(leaf));
-    this.registerExtensions(["csv"], VIEW_TYPE_CSV);
+    this.registerExtensions(["csv", "tsv"], VIEW_TYPE_CSV);
 
     this.registerView(VIEW_TYPE_ODS, (leaf: WorkspaceLeaf) => new OdsView(leaf));
     this.registerExtensions(["ods"], VIEW_TYPE_ODS);
@@ -21,7 +28,14 @@ export default class LibreOfficeCsvEditorViewerPlugin extends Plugin {
     this.registerDomEvent(window, "beforeunload", (evt: BeforeUnloadEvent) => {
       if (unsavedPaths.size === 0) return;
       evt.preventDefault();
-      evt.returnValue = "Unsaved spreadsheet changes will be lost.";
+    });
+
+    registerEmbeds(this);
+
+    this.addCommand({
+      id: "search-in-files",
+      name: "Search in spreadsheets and documents",
+      callback: () => new FileSearchModal(this.app).open(),
     });
 
     this.registerEvent(
@@ -47,6 +61,14 @@ export default class LibreOfficeCsvEditorViewerPlugin extends Plugin {
         );
       }),
     );
+  }
+
+  onunload(): void {
+    activeDocument.body.setCssProps({ "--ocsv-font-size": "" });
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.saveData(settings);
   }
 
   /** Creates a new file in the folder, then opens it. Text content uses vault.create, bytes use createBinary. */

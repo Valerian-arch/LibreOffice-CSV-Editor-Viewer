@@ -2,16 +2,16 @@ import { Menu } from "obsidian";
 
 /** The actions the right-click menu on a table cell can run. */
 export interface CellActions {
-  insertRowAbove(): void;
-  insertRowBelow(): void;
-  deleteRow(): void;
-  insertColumnLeft(): void;
-  insertColumnRight(): void;
-  deleteColumn(): void;
-  cut(): void;
-  copy(): void;
-  paste(): void;
-  clear(): void;
+  insertRowAbove: () => void;
+  insertRowBelow: () => void;
+  deleteRow: () => void;
+  insertColumnLeft: () => void;
+  insertColumnRight: () => void;
+  deleteColumn: () => void;
+  cut: () => void;
+  copy: () => void;
+  paste: () => void;
+  clear: () => void;
 }
 
 /** Shows the cell menu at the mouse position. Used by both the CSV and spreadsheet views. */

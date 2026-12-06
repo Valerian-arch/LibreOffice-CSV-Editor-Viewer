@@ -1,5 +1,6 @@
-import { Notice, setIcon } from "obsidian";
+import { Menu, Notice, setIcon } from "obsidian";
 import { CellActions, History, pasteText, showCellMenu } from "./grid";
+import { CellFormat, displayValue, editValue, NumFormat, normalizeFormat, sameFormat } from "./odf";
 
 export type Cell = string | number | boolean;
 
@@ -26,13 +27,18 @@ export interface GridState {
   colWidths: (number | null)[];
   rowHeights: (number | null)[];
   wraps: boolean[][];
+  formats: (CellFormat | null)[][];
 }
 
 export interface GridOptions {
   /** CSV: the first row is a header, and sorting keeps it on top. */
-  headerRow: boolean;
-  /** Turns typed or pasted text into a cell value. */
-  parse: (text: string) => Cell;
+  headerRow: () => boolean;
+  /** Freeze the first row when a file opens. */
+  freezeRowDefault?: () => boolean;
+  /** Shows the cell formatting tools (bold, colors, number formats). Used for .ods. */
+  formatting?: boolean;
+  /** Turns typed or pasted text into a cell value. The cell's format is passed when there is one. */
+  parse: (text: string, format?: CellFormat | null) => Cell;
   /** Called after every change, so the view can save or mark the file as changed. */
   onChange: () => void;
   /** Lets the view add its own buttons (such as Save) at the start of the toolbar. */
@@ -81,6 +87,10 @@ export class GridEditor {
   rowHeights: (number | null)[] = [];
   /** True for cells whose text wraps onto several lines. */
   wraps: boolean[][] = [[false]];
+  /** Formatting for each cell (null = plain). Only used when the formatting option is on. */
+  formats: (CellFormat | null)[][] = [[null]];
+  private freezeRow = false;
+  private freezeCol = false;
   private resizeRow = -1;
   private resizeStartY = 0;
   private resizeStartHeight = 0;
@@ -138,6 +148,7 @@ export class GridEditor {
     colWidths?: (number | null)[],
     rowHeights?: (number | null)[],
     wraps?: boolean[][],
+    formats?: (CellFormat | null)[][],
   ): void {
     this.rows = rows.length > 0 ? rows : [[""]];
     this.cellRefs = cellRefs ?? this.rows.map((row) => row.map(() => null));
@@ -145,6 +156,9 @@ export class GridEditor {
     this.colWidths = colWidths ? [...colWidths] : [];
     this.rowHeights = rowHeights ? [...rowHeights] : [];
     this.wraps = wraps ? wraps.map((row) => [...row]) : this.rows.map((row) => row.map(() => false));
+    this.formats = formats ? formats.map((row) => [...row]) : this.rows.map((row) => row.map(() => null));
+    this.freezeRow = this.options.freezeRowDefault?.() ?? false;
+    this.freezeCol = false;
     this.syncRefs();
     this.history.clear();
     this.anchor = { r: 0, c: 0 };
@@ -209,6 +223,34 @@ export class GridEditor {
     );
     this.addTool(toolbar, "minus", "Column", "Delete the selected columns", () => this.actions().deleteColumn());
     this.addTool(toolbar, "wrap-text", "Wrap", "Wrap text in the selected cells", () => this.toggleWrap());
+    const freeze = this.addTool(toolbar, "lock", "Freeze", "Keep the first row or column visible while scrolling", () => {
+      const menu = new Menu();
+      menu.addItem((item) =>
+        item
+          .setTitle("Freeze first row")
+          .setChecked(this.freezeRow)
+          .onClick(() => {
+            this.freezeRow = !this.freezeRow;
+            this.render();
+          }),
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle("Freeze first column")
+          .setChecked(this.freezeCol)
+          .onClick(() => {
+            this.freezeCol = !this.freezeCol;
+            this.render();
+          }),
+      );
+      const rect = freeze.getBoundingClientRect();
+      menu.showAtPosition({ x: rect.left, y: rect.bottom });
+    });
+    freeze.toggleClass("is-active", this.freezeRow || this.freezeCol);
+    this.addTool(toolbar, "clipboard-copy", "Markdown", "Copy the selection (or the whole sheet) as a Markdown table", () =>
+      void this.copyAsMarkdown(),
+    );
+    if (this.options.formatting) this.buildFormatTools(toolbar);
 
     this.buildSearchBar(root);
     const formulaBar = root.createDiv({ cls: "ocsv-formula-bar" });
@@ -232,6 +274,8 @@ export class GridEditor {
 
     const wrapper = root.createDiv({ cls: "ocsv-table-wrapper" });
     const table = wrapper.createEl("table", { cls: "ocsv-table" });
+    table.toggleClass("ocsv-freeze-row", this.freezeRow);
+    table.toggleClass("ocsv-freeze-col", this.freezeCol);
     const width = this.width();
     const colgroup = table.createEl("colgroup");
     colgroup.createEl("col").setCssStyles({ width: "44px" });
@@ -304,7 +348,8 @@ export class GridEditor {
       for (let c = 0; c < width; c++) {
         const td = tr.createEl("td");
         const input = td.createEl("textarea", { attr: { rows: "1" } });
-        input.value = String(row[c] ?? "");
+        input.value = this.displayText(r, c);
+        this.applyCellFormat(td, input, r, c);
         td.addEventListener("mousedown", (evt: MouseEvent) => {
           if (evt.button !== 0) return;
           this.pointerDown = true;
@@ -322,6 +367,13 @@ export class GridEditor {
         });
         input.addEventListener("focus", () => {
           if (!this.pointerDown) this.selectCell(r, c, false);
+          // Formatted numbers (like 50% or $1.00) are edited in a form that reads back the same value.
+          const edit = this.editText(r, c);
+          if (input.value !== edit) input.value = edit;
+        });
+        input.addEventListener("blur", () => {
+          const shown = this.displayText(r, c);
+          if (input.value !== shown) input.value = shown;
         });
         input.addEventListener("input", () => {
           this.setCell(r, c, input.value);
@@ -339,10 +391,126 @@ export class GridEditor {
       this.tds.push(tdRow);
     });
     this.inputs.forEach((row, r) => row.forEach((_input, c) => this.fitCell(r, c)));
+    if (this.freezeRow) table.setCssProps({ "--ocsv-head-h": `${header.getBoundingClientRect().height}px` });
 
     this.refreshSelection();
     this.updateButtons();
     if (hadFocus) root.focus({ preventScroll: true });
+  }
+
+  // ---------- formatting ----------
+
+  private formatOf(r: number, c: number): CellFormat | null {
+    return this.formats[r]?.[c] ?? null;
+  }
+
+  /** The text a cell shows when it isn't being edited (numbers in their format, like 50% or $1.00). */
+  private displayText(r: number, c: number): string {
+    return displayValue(this.rows[r]?.[c] ?? "", this.formatOf(r, c));
+  }
+
+  /** The text a cell shows while being edited. Typing it back gives the same value. */
+  private editText(r: number, c: number): string {
+    return editValue(this.rows[r]?.[c] ?? "", this.formatOf(r, c));
+  }
+
+  /** Shows bold, italic and colors on a cell. Colors are only used when they are plain #rrggbb values. */
+  private applyCellFormat(td: HTMLElement, input: HTMLTextAreaElement, r: number, c: number): void {
+    const f = normalizeFormat(this.formatOf(r, c));
+    const hex = (v: string | null) => (v && /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(v) ? v : "");
+    input.setCssStyles({
+      fontWeight: f.bold ? "bold" : "",
+      fontStyle: f.italic ? "italic" : "",
+      color: hex(f.color),
+    });
+    td.setCssStyles({ backgroundColor: hex(f.bg) });
+  }
+
+  private buildFormatTools(toolbar: HTMLElement): void {
+    toolbar.createSpan({ cls: "ocsv-tool-sep" });
+    this.addTool(toolbar, "bold", "", "Bold", () => this.toggleFormat("bold"));
+    this.addTool(toolbar, "italic", "", "Italic", () => this.toggleFormat("italic"));
+
+    const textColor = toolbar.createEl("label", { cls: "ocsv-tool ocsv-color-tool", attr: { title: "Text color" } });
+    setIcon(textColor, "baseline");
+    const textInput = textColor.createEl("input", { type: "color" });
+    textInput.value = normalizeFormat(this.formatOf(this.anchor.r, this.anchor.c)).color ?? "#e03131";
+    textInput.addEventListener("change", () => this.setFormat({ color: textInput.value }));
+
+    const fillColor = toolbar.createEl("label", { cls: "ocsv-tool ocsv-color-tool", attr: { title: "Fill color" } });
+    setIcon(fillColor, "paint-bucket");
+    const fillInput = fillColor.createEl("input", { type: "color" });
+    fillInput.value = normalizeFormat(this.formatOf(this.anchor.r, this.anchor.c)).bg ?? "#fff3a3";
+    fillInput.addEventListener("change", () => this.setFormat({ bg: fillInput.value }));
+
+    const number = toolbar.createEl("select", { cls: "ocsv-select", attr: { title: "Number format" } });
+    const options: [NumFormat, string][] = [
+      ["general", "General"],
+      ["number2", "0.00"],
+      ["percent", "Percent"],
+      ["currency", "Currency ($)"],
+      ["other", "Other (from file)"],
+    ];
+    for (const [value, label] of options) number.createEl("option", { text: label, attr: { value } });
+    const otherOption = number.querySelector('option[value="other"]') as HTMLOptionElement;
+    otherOption.disabled = true;
+    number.value = normalizeFormat(this.formatOf(this.anchor.r, this.anchor.c)).num;
+    number.addEventListener("change", () => this.setFormat({ num: number.value as NumFormat }));
+
+    this.addTool(toolbar, "eraser", "", "Clear formatting", () =>
+      this.setFormat({ bold: false, italic: false, color: null, bg: null, num: "general" }),
+    );
+  }
+
+  /** Bold or italic on for the selection, or off when every selected cell already has it. */
+  private toggleFormat(key: "bold" | "italic"): void {
+    const q = this.rect();
+    let all = true;
+    for (let r = q.r1; r <= q.r2; r++) {
+      for (let c = q.c1; c <= q.c2; c++) if (!normalizeFormat(this.formatOf(r, c))[key]) all = false;
+    }
+    this.setFormat({ [key]: !all });
+  }
+
+  /** Changes formatting for every selected cell. */
+  private setFormat(patch: Partial<CellFormat>): void {
+    const q = this.rect();
+    this.recordHistory();
+    for (let r = q.r1; r <= q.r2; r++) {
+      for (let c = q.c1; c <= q.c2; c++) {
+        this.setCellValue(r, c, this.rows[r]?.[c] ?? "");
+        const next = { ...normalizeFormat(this.formatOf(r, c)), ...patch };
+        this.formats[r][c] = sameFormat(next, normalizeFormat(null)) ? null : next;
+      }
+    }
+    this.afterChange();
+  }
+
+  // ---------- Markdown ----------
+
+  /** The selection as a Markdown table, or the whole sheet when only one cell is selected. */
+  markdownTable(): string {
+    let q = this.rect();
+    if (q.r1 === q.r2 && q.c1 === q.c2) q = { r1: 0, c1: 0, r2: this.rows.length - 1, c2: this.width() - 1 };
+    const cell = (r: number, c: number) =>
+      this.displayText(r, c).replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+    const lines: string[] = [];
+    for (let r = q.r1; r <= q.r2; r++) {
+      const cells: string[] = [];
+      for (let c = q.c1; c <= q.c2; c++) cells.push(cell(r, c));
+      lines.push(`| ${cells.join(" | ")} |`);
+      if (r === q.r1) lines.push(`|${" --- |".repeat(q.c2 - q.c1 + 1)}`);
+    }
+    return lines.join("\n");
+  }
+
+  private async copyAsMarkdown(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(this.markdownTable());
+      new Notice("Copied as a Markdown table.");
+    } catch {
+      new Notice("Could not access the clipboard.");
+    }
   }
 
   // ---------- state ----------
@@ -355,6 +523,7 @@ export class GridEditor {
       colWidths: this.colWidths,
       rowHeights: this.rowHeights,
       wraps: this.wraps,
+      formats: this.formats,
     };
   }
 
@@ -363,13 +532,16 @@ export class GridEditor {
     while (this.cellRefs.length < this.rows.length) this.cellRefs.push([]);
     while (this.rowRefs.length < this.rows.length) this.rowRefs.push(null);
     while (this.wraps.length < this.rows.length) this.wraps.push([]);
+    while (this.formats.length < this.rows.length) this.formats.push([]);
     this.cellRefs.length = this.rows.length;
     this.rowRefs.length = this.rows.length;
     this.wraps.length = this.rows.length;
+    this.formats.length = this.rows.length;
     this.cellRefs.forEach((row, r) => {
       const width = this.rows[r].length;
       while (row.length < width) row.push(null);
       while (this.wraps[r].length < width) this.wraps[r].push(false);
+      while (this.formats[r].length < width) this.formats[r].push(null);
     });
   }
 
@@ -502,7 +674,7 @@ export class GridEditor {
     }
     this.nameBox?.setText(label);
     if (this.formulaInput) {
-      this.formulaInput.value = String(this.rows[this.anchor.r]?.[this.anchor.c] ?? "");
+      this.formulaInput.value = this.editText(this.anchor.r, this.anchor.c);
     }
   }
 
@@ -510,7 +682,7 @@ export class GridEditor {
 
   /** Column letter, or the header text for CSV files that have a header row. */
   private headerLabel(c: number): string {
-    const header = this.options.headerRow ? this.rows[0]?.[c] : undefined;
+    const header = this.options.headerRow() ? this.rows[0]?.[c] : undefined;
     return header !== undefined && String(header) !== "" ? String(header) : columnName(c);
   }
 
@@ -727,7 +899,7 @@ export class GridEditor {
       this.history.record(this.snapshot());
       this.editKey = key;
     }
-    this.setCellValue(r, c, this.options.parse(text));
+    this.setCellValue(r, c, this.options.parse(text, this.formats[r]?.[c] ?? null));
     this.updateButtons();
     this.options.onChange();
   }
@@ -744,6 +916,9 @@ export class GridEditor {
     while (this.wraps.length <= r) this.wraps.push([]);
     const wrapRow = this.wraps[r];
     while (wrapRow.length <= c) wrapRow.push(false);
+    while (this.formats.length <= r) this.formats.push([]);
+    const formatRow = this.formats[r];
+    while (formatRow.length <= c) formatRow.push(null);
   }
 
   /** Saves a snapshot before a change that isn't part of typing. */
@@ -785,6 +960,7 @@ export class GridEditor {
       this.rowRefs.splice(at + i, 0, null);
       this.rowHeights.splice(at + i, 0, null);
       this.wraps.splice(at + i, 0, new Array<boolean>(width).fill(false));
+      this.formats.splice(at + i, 0, new Array<CellFormat | null>(width).fill(null));
     }
     this.anchor = { r: at, c: 0 };
     this.end = { r: at + count - 1, c: 0 };
@@ -805,6 +981,7 @@ export class GridEditor {
     this.rowRefs.splice(r1, count);
     this.rowHeights.splice(r1, count);
     this.wraps.splice(r1, count);
+    this.formats.splice(r1, count);
     const r = Math.min(r1, this.rows.length - 1);
     this.anchor = { r, c: Math.min(this.anchor.c, this.width() - 1) };
     this.end = { ...this.anchor };
@@ -824,6 +1001,9 @@ export class GridEditor {
       const wrapRow = this.wraps[r];
       while (wrapRow.length < at) wrapRow.push(false);
       wrapRow.splice(at, 0, ...new Array<boolean>(count).fill(false));
+      const formatRow = this.formats[r];
+      while (formatRow.length < at) formatRow.push(null);
+      formatRow.splice(at, 0, ...new Array<CellFormat | null>(count).fill(null));
     });
     this.colWidths.splice(at, 0, ...new Array<number | null>(count).fill(null));
     this.anchor = { r: 0, c: at };
@@ -846,6 +1026,8 @@ export class GridEditor {
       if (c1 < refs.length) refs.splice(c1, count);
       const wrapRow = this.wraps[r];
       if (c1 < wrapRow.length) wrapRow.splice(c1, count);
+      const formatRow = this.formats[r];
+      if (c1 < formatRow.length) formatRow.splice(c1, count);
     });
     this.colWidths.splice(c1, count);
     const c = Math.min(c1, this.width() - 1);
@@ -901,7 +1083,7 @@ export class GridEditor {
     const direction = this.sortAscending ? 1 : -1;
     this.recordHistory();
 
-    const first = this.options.headerRow ? 1 : 0;
+    const first = this.options.headerRow() ? 1 : 0;
     const order = this.rows.map((_row, i) => i).slice(first);
     order.sort((a, b) => compareCells(String(this.rows[a][c] ?? ""), String(this.rows[b][c] ?? "")) * direction);
     const all = this.rows.map((_row, i) => i).slice(0, first).concat(order);
@@ -910,6 +1092,7 @@ export class GridEditor {
     this.rowRefs = all.map((i) => this.rowRefs[i]);
     this.rowHeights = all.map((i) => this.rowHeights[i]);
     this.wraps = all.map((i) => this.wraps[i]);
+    this.formats = all.map((i) => this.formats[i]);
     this.afterChange();
   }
 
@@ -973,6 +1156,7 @@ export class GridEditor {
     this.colWidths = state.colWidths;
     this.rowHeights = state.rowHeights;
     this.wraps = state.wraps;
+    this.formats = state.formats ?? this.rows.map((row) => row.map(() => null));
     this.syncRefs();
     const r = Math.min(this.anchor.r, this.rows.length - 1);
     const c = Math.min(this.anchor.c, this.width() - 1);

@@ -1,4 +1,4 @@
-import { childrenOf, ElementRegistry, intAttr, NS, OdfFiles, parseXml, readXmlPart } from "./odf";
+import { childrenOf, ElementRegistry, intAttr, NS, OdfFiles, parseXml, readXmlPart, serializeXml, writeXmlPart } from "./odf";
 
 /**
  * Reads and writes the text of .odt (LibreOffice Writer) documents.
@@ -29,6 +29,13 @@ export interface OdtModel {
   registry: ElementRegistry;
   /** True when styles.xml was changed (a heading style was added) and must be written back. */
   stylesChanged: boolean;
+  /** Pictures added in the editor that the rebuilt document uses (paths inside the zip, like "Pictures/x.png"). */
+  usedPictures: string[];
+}
+
+/** Paths for pictures added in the editor. Only these may be created by an insert. */
+export function isNewPicturePath(path: string): boolean {
+  return /^Pictures\/ocsv-[A-Za-z0-9_-]+\.(png|jpe?g|gif|svg|webp|bmp)$/.test(path);
 }
 
 export function readOdt(files: OdfFiles): OdtModel {
@@ -37,7 +44,7 @@ export function readOdt(files: OdfFiles): OdtModel {
   const officeBody = childrenOf(content.documentElement, NS.office, "body")[0];
   const body = officeBody ? childrenOf(officeBody, NS.office, "text")[0] : undefined;
   if (!body) throw new Error("This file is not a text document.");
-  return { content, styles, body, registry: new ElementRegistry(), stylesChanged: false };
+  return { content, styles, body, registry: new ElementRegistry(), stylesChanged: false, usedPictures: [] };
 }
 
 /** Text formatting. undefined means "not set here, inherit". null color/bg means "explicitly removed". */
@@ -483,7 +490,7 @@ class Renderer {
       const rows = el.getElementsByTagNameNS(NS.table, "table-row");
       for (let r = 0; r < rows.length && r < 500; r++) {
         const tr = this.html.createElement("tr");
-        for (const cell of elementChildren(rows[r] as Element)) {
+        for (const cell of elementChildren(rows[r])) {
           if (cell.namespaceURI !== NS.table) continue;
           if (cell.localName !== "table-cell" && cell.localName !== "covered-table-cell") continue;
           if (cell.localName === "covered-table-cell") continue;
@@ -607,7 +614,8 @@ interface InlineCtx {
 type InlineItem =
   | { kind: "text"; text: string; ctx: InlineCtx }
   | { kind: "br"; ctx: InlineCtx }
-  | { kind: "atom"; id: number; ctx: InlineCtx };
+  | { kind: "atom"; id: number; ctx: InlineCtx }
+  | { kind: "newpic"; path: string; width: string; height: string; ctx: InlineCtx };
 
 export interface RebuildOptions {
   /** True when the HTML element still matches what was rendered for registry element id. */
@@ -634,7 +642,7 @@ class Builder {
   }
 
   private clone(el: Element): Element {
-    return this.d.importNode(el, true) as Element;
+    return this.d.importNode(el, true);
   }
 
   private unchangedRef(el: Element): Element | null {
@@ -694,7 +702,7 @@ class Builder {
         }
         const original = this.orig(idAttr(el, "data-ref"));
         if (original && isOdf(original, NS.text, "section")) {
-          const section = this.d.importNode(original, false) as Element;
+          const section = this.d.importNode(original, false);
           const inner: Element[] = [];
           this.blocks(el, inner, listStyle, level);
           inner.forEach((b) => section.appendChild(b));
@@ -729,7 +737,7 @@ class Builder {
       const sameKind =
         original && isOdf(original, NS.text, "h") && intAttr(original, NS.text, "outline-level", 1) === heading;
       if (sameKind && original) {
-        para = this.d.importNode(original, false) as Element;
+        para = this.d.importNode(original, false);
         styleName = original.getAttributeNS(NS.text, "style-name");
       } else {
         para = this.d.createElementNS(NS.text, "text:h");
@@ -737,7 +745,7 @@ class Builder {
       }
       para.setAttributeNS(NS.text, "text:outline-level", String(heading));
     } else if (original && isOdf(original, NS.text, "p")) {
-      para = this.d.importNode(original, false) as Element;
+      para = this.d.importNode(original, false);
       styleName = original.getAttributeNS(NS.text, "style-name");
     } else {
       para = this.d.createElementNS(NS.text, "text:p");
@@ -815,7 +823,7 @@ class Builder {
     const original = this.orig(idAttr(li, "data-ref"));
     const item =
       original && (isOdf(original, NS.text, "list-item") || isOdf(original, NS.text, "list-header"))
-        ? (this.d.importNode(original, false) as Element)
+        ? this.d.importNode(original, false)
         : this.d.createElementNS(NS.text, "text:list-item");
     item.removeAttributeNS("http://www.w3.org/XML/1998/namespace", "id");
     const inner: Element[] = [];
@@ -850,7 +858,7 @@ class Builder {
         const original = this.orig(linkRef);
         container =
           original && isOdf(original, NS.text, "a")
-            ? (this.d.importNode(original, false) as Element)
+            ? this.d.importNode(original, false)
             : this.d.createElementNS(NS.text, "text:a");
         container.setAttributeNS(XLINK, "xlink:href", href);
         if (!container.getAttributeNS(XLINK, "type")) container.setAttributeNS(XLINK, "xlink:type", "simple");
@@ -876,6 +884,12 @@ class Builder {
       if (item.kind === "br") {
         container.appendChild(this.d.createElementNS(NS.text, "text:line-break"));
         atStart = true;
+        k++;
+        continue;
+      }
+      if (item.kind === "newpic") {
+        container.appendChild(this.pictureFrame(item.path, item.width, item.height));
+        atStart = false;
         k++;
         continue;
       }
@@ -954,6 +968,14 @@ class Builder {
       items.push({ kind: "atom", id: atomId, ctx });
       return;
     }
+    const newPicture = el.getAttribute("data-newpic");
+    if (newPicture !== null) {
+      const len = (v: string | null) => (v && /^\d+(\.\d+)?in$/.test(v) ? v : "2in");
+      if (isNewPicturePath(newPicture)) {
+        items.push({ kind: "newpic", path: newPicture, width: len(el.getAttribute("data-w")), height: len(el.getAttribute("data-h")), ctx });
+      }
+      return;
+    }
     if (el.getAttribute("contenteditable") === "false") return;
     const tag = tagOf(el);
     if (tag === "br") {
@@ -1013,6 +1035,26 @@ class Builder {
       else if (hex) next.eff.bg = hex;
     }
     Array.from(el.childNodes).forEach((c) => this.collect(c, next, items));
+  }
+
+  /** A picture frame for an image added in the editor, placed in the text like a character. */
+  private pictureFrame(path: string, width: string, height: string): Element {
+    const frame = this.d.createElementNS(DRAW, "draw:frame");
+    frame.setAttributeNS(DRAW, "draw:name", path.replace(/^Pictures\//, "").replace(/\.[a-z]+$/, ""));
+    frame.setAttributeNS(NS.text, "text:anchor-type", "as-char");
+    frame.setAttributeNS(SVG, "svg:width", width);
+    frame.setAttributeNS(SVG, "svg:height", height);
+    frame.setAttributeNS(DRAW, "draw:z-index", "0");
+    const image = this.d.createElementNS(DRAW, "draw:image");
+    image.setAttributeNS(XLINK, "xlink:href", path);
+    image.setAttributeNS(XLINK, "xlink:type", "simple");
+    image.setAttributeNS(XLINK, "xlink:show", "embed");
+    image.setAttributeNS(XLINK, "xlink:actuate", "onLoad");
+    const type = imageType(path);
+    if (type) image.setAttributeNS(DRAW, "draw:mime-type", type);
+    frame.appendChild(image);
+    if (!this.model.usedPictures.includes(path)) this.model.usedPictures.push(path);
+    return frame;
   }
 
   /** The text style name for a run, or null for plain text. Creates automatic styles as needed. */
@@ -1218,4 +1260,26 @@ function inlineText(el: Element): string {
     }
   });
   return out;
+}
+
+const MANIFEST = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
+
+/** Adds file entries to META-INF/manifest.xml for files added to the zip (skips ones already listed). */
+export function addManifestEntries(files: OdfFiles, entries: { path: string; type: string }[]): void {
+  if (entries.length === 0) return;
+  const doc = parseXml(readXmlPart(files, "META-INF/manifest.xml"));
+  const root = doc.documentElement;
+  const listed = new Set<string>();
+  for (const el of elementChildren(root)) {
+    const path = el.getAttributeNS(MANIFEST, "full-path");
+    if (path) listed.add(path);
+  }
+  for (const entry of entries) {
+    if (listed.has(entry.path)) continue;
+    const el = doc.createElementNS(MANIFEST, "manifest:file-entry");
+    el.setAttributeNS(MANIFEST, "manifest:full-path", entry.path);
+    el.setAttributeNS(MANIFEST, "manifest:media-type", entry.type);
+    root.appendChild(el);
+  }
+  writeXmlPart(files, "META-INF/manifest.xml", serializeXml(doc));
 }

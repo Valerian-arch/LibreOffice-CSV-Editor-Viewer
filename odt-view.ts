@@ -1,6 +1,8 @@
-import { FileView, Notice, setIcon, TFile } from "obsidian";
+import { App, FileView, FuzzySuggestModal, normalizePath, Notice, setIcon, TFile } from "obsidian";
+import { editorToMarkdown } from "./markdown";
 import { OdfFiles, packOdf, serializeXml, unpackOdf, writeXmlPart } from "./odf";
 import {
+  addManifestEntries,
   imageType,
   NO_COLOR_SENTINEL,
   NO_HIGHLIGHT_SENTINEL,
@@ -9,7 +11,38 @@ import {
   rebuildOdt,
   renderOdt,
 } from "./odt";
-import { backupPathFor, ConfirmModal, unsavedPaths } from "./ods";
+import { backupPathFor, ConfirmModal, PromptModal, unsavedPaths } from "./ods";
+import { settings } from "./settings";
+
+const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "gif", "svg", "webp", "bmp"];
+
+/** Lets the user pick an image from the vault. */
+class ImagePickerModal extends FuzzySuggestModal<TFile> {
+  constructor(
+    app: App,
+    private readonly onPick: (file: TFile) => void,
+  ) {
+    super(app);
+    this.setPlaceholder("Pick an image from your vault");
+  }
+
+  getItems(): TFile[] {
+    return this.app.vault.getFiles().filter((f) => IMAGE_EXTENSIONS.includes(f.extension.toLowerCase()));
+  }
+
+  getItemText(file: TFile): string {
+    return file.path;
+  }
+
+  onChooseItem(file: TFile): void {
+    this.onPick(file);
+  }
+}
+
+/** Only these link addresses are opened by Ctrl+click. */
+function openableLink(href: string): boolean {
+  return /^(https?:|mailto:)/i.test(href.trim());
+}
 
 export const VIEW_TYPE_ODT = "office-csv-editor-viewer-odt";
 
@@ -22,6 +55,7 @@ interface OdtDraft {
   model: OdtModel;
   nodes: DocumentFragment;
   snapshots: Map<number, string>;
+  newPictures: Map<string, Uint8Array>;
 }
 
 /** Unsaved edits from documents that were closed. Kept in memory until saved or discarded. */
@@ -55,6 +89,11 @@ export class OdtView extends FileView {
   private palette: HTMLElement | null = null;
   private savedRange: Range | null = null;
   private pictureUrls = new Map<string, string>();
+  /** Images inserted since the last save, by their path inside the file. */
+  private newPictures = new Map<string, Uint8Array>();
+  private wordCount: HTMLElement | null = null;
+  private wordCountTimer = 0;
+  private dirtySince = 0;
 
   getViewType(): string {
     return VIEW_TYPE_ODT;
@@ -73,15 +112,25 @@ export class OdtView extends FileView {
     this.buildToolbar(this.contentEl.createDiv({ cls: "ocsv-toolbar" }));
     const scroller = this.contentEl.createDiv({ cls: "ocsv-odt-scroller" });
     this.editor = scroller.createDiv({ cls: "ocsv-odt-editor", attr: { contenteditable: "true", spellcheck: "true" } });
+    this.wordCount = this.contentEl.createDiv({ cls: "ocsv-odt-wordcount" });
     this.contentEl.createDiv({
       cls: "ocsv-save-note",
       text: "Paragraphs you don't change are saved exactly as they were. Grey boxes (tables, images, fields) are kept but can't be edited here.",
     });
 
-    this.registerDomEvent(this.editor, "input", () => this.markDirty());
+    this.registerDomEvent(this.editor, "input", () => {
+      this.markDirty();
+      this.scheduleWordCount();
+    });
+    this.registerInterval(window.setInterval(() => this.autoSave(), 15000));
     this.registerDomEvent(this.editor, "paste", (evt: ClipboardEvent) => this.onPaste(evt));
     this.registerDomEvent(this.editor, "click", (evt: MouseEvent) => {
-      if ((evt.target as HTMLElement).closest("a")) evt.preventDefault();
+      const link = (evt.target as HTMLElement).closest("a");
+      if (!link) return;
+      evt.preventDefault();
+      // Ctrl+click (Cmd+click on Mac) opens web and email links in the browser.
+      const href = link.getAttribute("data-href") ?? "";
+      if ((evt.ctrlKey || evt.metaKey) && openableLink(href)) window.open(href.trim());
     });
     this.registerDomEvent(this.editor, "focus", () => {
       const doc = this.editor.ownerDocument;
@@ -116,6 +165,8 @@ export class OdtView extends FileView {
         this.originalBytes = draft.originalBytes;
         this.model = draft.model;
         this.snapshots = draft.snapshots;
+        this.newPictures = draft.newPictures;
+        this.dirtySince = Date.now();
         this.editor.empty();
         this.editor.appendChild(draft.nodes);
         this.fillPictures();
@@ -136,6 +187,7 @@ export class OdtView extends FileView {
     }
     this.editor.setAttr("contenteditable", "true");
     this.updateFileButtons();
+    this.updateWordCount();
   }
 
   async onUnloadFile(_file: TFile): Promise<void> {
@@ -144,6 +196,7 @@ export class OdtView extends FileView {
     this.originalBytes = null;
     this.model = null;
     this.snapshots = new Map();
+    this.newPictures = new Map();
     this.dirty = false;
     this.editor.empty();
     this.revokePictures();
@@ -161,7 +214,9 @@ export class OdtView extends FileView {
       model: this.model,
       nodes,
       snapshots: this.snapshots,
+      newPictures: this.newPictures,
     });
+    this.newPictures = new Map();
     this.dirty = false;
     new Notice(`${file.name} has unsaved changes. They will be restored when you reopen it.`);
   }
@@ -192,9 +247,10 @@ export class OdtView extends FileView {
     this.editor.querySelectorAll("img[data-pic]").forEach((img) => {
       const path = img.getAttribute("data-pic") ?? "";
       let url = this.pictureUrls.get(path);
-      if (!url && base[path]) {
+      const bytes = base[path] ?? this.newPictures.get(path);
+      if (!url && bytes) {
         const type = imageType(path) ?? "application/octet-stream";
-        url = URL.createObjectURL(new Blob([base[path].slice()], { type }));
+        url = URL.createObjectURL(new Blob([bytes.slice()], { type }));
         this.pictureUrls.set(path, url);
       }
       if (url) img.setAttribute("src", url);
@@ -248,6 +304,12 @@ export class OdtView extends FileView {
     this.addTool(toolbar, "align-center", "", "Center", () => this.exec("justifyCenter"));
     this.addTool(toolbar, "align-right", "", "Align right", () => this.exec("justifyRight"));
     this.addTool(toolbar, "align-justify", "", "Justify", () => this.exec("justifyFull"));
+    this.addSeparator(toolbar);
+    this.addTool(toolbar, "link", "", "Add or change a link", () => this.editLink());
+    this.addTool(toolbar, "unlink", "", "Remove link", () => this.removeLink());
+    this.addTool(toolbar, "image-plus", "", "Insert an image from your vault", () => this.pickImage());
+    this.addSeparator(toolbar);
+    this.addTool(toolbar, "file-down", "Markdown", "Export to a new Markdown note", () => void this.exportMarkdown());
     this.updateFileButtons();
   }
 
@@ -392,6 +454,169 @@ export class OdtView extends FileView {
     if (text) this.editor.ownerDocument.execCommand("insertText", false, text);
   }
 
+  // --- links, images, word count, export ---
+
+  /** The link element around the current selection, if any. */
+  private selectedLink(): HTMLElement | null {
+    const range = this.savedRange;
+    if (!range) return null;
+    let node: Node | null = range.startContainer;
+    while (node && node !== this.editor) {
+      if (node.nodeType === 1 && (node as Element).tagName === "A") return node as HTMLElement;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  private editLink(): void {
+    if (!this.model) return;
+    const existing = this.selectedLink();
+    const range = this.savedRange?.cloneRange() ?? null;
+    new PromptModal(this.app, existing ? "Change link" : "Add link", existing?.getAttribute("data-href") ?? "https://", (value) => {
+      const href = value.trim();
+      if (!href) return;
+      if (existing) {
+        existing.setAttribute("data-href", href);
+        existing.setAttribute("title", href);
+        this.markDirty();
+        return;
+      }
+      this.savedRange = range;
+      this.restoreSelection();
+      const sel = this.editor.ownerDocument.getSelection();
+      if (!sel || sel.rangeCount === 0) return;
+      if (sel.isCollapsed) {
+        const a = createEl("a", { text: href, attr: { "data-href": href, title: href } });
+        const r = sel.getRangeAt(0);
+        r.insertNode(a);
+        r.setStartAfter(a);
+        r.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r);
+      } else {
+        this.editor.ownerDocument.execCommand("createLink", false, href);
+        // The browser adds a real href; keep the address only as data, like links read from files.
+        this.editor.querySelectorAll("a[href]").forEach((a) => {
+          a.setAttribute("data-href", a.getAttribute("href") ?? href);
+          a.setAttribute("title", a.getAttribute("href") ?? href);
+          a.removeAttribute("href");
+        });
+      }
+      this.markDirty();
+    }).open();
+  }
+
+  private removeLink(): void {
+    const link = this.selectedLink();
+    if (!link) {
+      new Notice("Put the cursor inside a link first.");
+      return;
+    }
+    const parent = link.parentNode;
+    if (!parent) return;
+    while (link.firstChild) parent.insertBefore(link.firstChild, link);
+    parent.removeChild(link);
+    this.markDirty();
+  }
+
+  private pickImage(): void {
+    if (!this.model) return;
+    const range = this.savedRange?.cloneRange() ?? null;
+    new ImagePickerModal(this.app, (file) => void this.insertImage(file, range)).open();
+  }
+
+  /** Inserts a picture at the cursor. It is stored inside the .odt file when you save. */
+  private async insertImage(file: TFile, range: Range | null): Promise<void> {
+    const bytes = new Uint8Array(await this.app.vault.readBinary(file));
+    const ext = file.extension.toLowerCase() === "jpeg" ? "jpg" : file.extension.toLowerCase();
+    const path = `Pictures/ocsv-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}.${ext}`;
+    this.newPictures.set(path, bytes);
+    const url = URL.createObjectURL(new Blob([bytes.slice()], { type: imageType(path) ?? "application/octet-stream" }));
+    this.pictureUrls.set(path, url);
+
+    // Size: the picture's own size at 96 dpi, at most 6 inches wide.
+    const size = await new Promise<{ w: number; h: number }>((resolve) => {
+      const probe = new Image();
+      probe.onload = () => resolve({ w: probe.naturalWidth || 300, h: probe.naturalHeight || 200 });
+      probe.onerror = () => resolve({ w: 300, h: 200 });
+      probe.src = url;
+    });
+    const scale = Math.min(1, 576 / size.w);
+    const widthIn = `${((size.w * scale) / 96).toFixed(3)}in`;
+    const heightIn = `${((size.h * scale) / 96).toFixed(3)}in`;
+
+    const frame = createSpan({
+      cls: "ocsv-odt-atom ocsv-odt-frame",
+      attr: { contenteditable: "false", "data-newpic": path, "data-w": widthIn, "data-h": heightIn },
+    });
+    frame.createEl("img", { attr: { "data-pic": path, src: url, alt: file.basename } });
+
+    this.savedRange = range;
+    this.restoreSelection();
+    const sel = this.editor.ownerDocument.getSelection();
+    if (sel && sel.rangeCount > 0 && this.editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+      const r = sel.getRangeAt(0);
+      r.deleteContents();
+      r.insertNode(frame);
+      r.setStartAfter(frame);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+    } else {
+      const p = this.editor.createEl("p");
+      p.appendChild(frame);
+    }
+    this.markDirty();
+  }
+
+  private scheduleWordCount(): void {
+    window.clearTimeout(this.wordCountTimer);
+    this.wordCountTimer = window.setTimeout(() => this.updateWordCount(), 300);
+  }
+
+  /** Words and characters in the editable text (grey boxes are not counted). */
+  private updateWordCount(): void {
+    if (!this.wordCount) return;
+    let text = "";
+    const walk = (node: Node) => {
+      if (node.nodeType === 3) text += node.nodeValue ?? "";
+      else if (node.nodeType === 1) {
+        const el = node as Element;
+        if (el.getAttribute("contenteditable") === "false") return;
+        if (/^(P|H[1-6]|LI|DIV|BR)$/.test(el.tagName)) text += " ";
+        el.childNodes.forEach(walk);
+      }
+    };
+    this.editor.childNodes.forEach(walk);
+    const words = (text.match(/\S+/g) ?? []).length;
+    const chars = text.replace(/\s+/g, " ").trim().length;
+    this.wordCount.setText(`${words} ${words === 1 ? "word" : "words"} · ${chars} characters`);
+  }
+
+  /** Writes the document (including unsaved edits) to a new Markdown note next to the file, then opens it. */
+  private async exportMarkdown(): Promise<void> {
+    const file = this.file;
+    if (!file || !this.model) return;
+    const folder = file.parent && !file.parent.isRoot() ? `${file.parent.path}/` : "";
+    let path = normalizePath(`${folder}${file.basename}.md`);
+    let n = 1;
+    while (this.app.vault.getAbstractFileByPath(path)) path = normalizePath(`${folder}${file.basename} ${n++}.md`);
+    try {
+      const note = await this.app.vault.create(path, editorToMarkdown(this.editor));
+      await this.app.workspace.getLeaf(true).openFile(note);
+      new Notice(`Exported to ${note.path}`);
+    } catch (err) {
+      new Notice(`Could not export: ${String(err)}`);
+    }
+  }
+
+  /** Saves when auto-save is on and the oldest unsaved change is old enough. */
+  private autoSave(): void {
+    const minutes = settings.autoSaveMinutes;
+    if (minutes <= 0 || !this.dirty || this.saving || this.dirtySince === 0) return;
+    if (Date.now() - this.dirtySince >= minutes * 60000) void this.save();
+  }
+
   // --- saving ---
 
   private updateFileButtons(): void {
@@ -401,6 +626,7 @@ export class OdtView extends FileView {
 
   private markDirty(): void {
     if (!this.model) return;
+    if (!this.dirty) this.dirtySince = Date.now();
     this.dirty = true;
     if (this.file) unsavedPaths.add(this.file.path);
     this.updateFileButtons();
@@ -429,6 +655,15 @@ export class OdtView extends FileView {
       unchanged: (el, id) => this.snapshots.get(id) === signature(el),
     });
     const files: OdfFiles = { ...this.base };
+    // Pictures inserted in the editor that are still in the document go into the file.
+    const added: { path: string; type: string }[] = [];
+    for (const path of model.usedPictures) {
+      const bytes = this.newPictures.get(path);
+      if (!bytes) continue;
+      files[path] = bytes;
+      added.push({ path, type: imageType(path) ?? "application/octet-stream" });
+    }
+    addManifestEntries(files, added);
     writeXmlPart(files, "content.xml", serializeXml(model.content));
     if (model.stylesChanged && model.styles) writeXmlPart(files, "styles.xml", serializeXml(model.styles));
     return packOdf(files);
@@ -472,6 +707,8 @@ export class OdtView extends FileView {
       drafts.delete(file.path);
       unsavedPaths.delete(file.path);
       this.dirty = false;
+      this.dirtySince = 0;
+      this.newPictures = new Map();
       const scroller = this.editor.parentElement;
       const scrollTop = scroller?.scrollTop ?? 0;
       this.loadBytes(newBytes);
