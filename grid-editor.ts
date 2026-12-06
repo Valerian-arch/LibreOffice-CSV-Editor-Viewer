@@ -234,9 +234,9 @@ export class GridEditor {
     const table = wrapper.createEl("table", { cls: "ocsv-table" });
     const width = this.width();
     const colgroup = table.createEl("colgroup");
-    colgroup.createEl("col").style.width = "44px";
+    colgroup.createEl("col").setCssStyles({ width: "44px" });
     for (let c = 0; c < width; c++) {
-      colgroup.createEl("col").style.width = `${this.widthOf(c)}px`;
+      colgroup.createEl("col").setCssStyles({ width: `${this.widthOf(c)}px` });
     }
 
     const header = table.createEl("tr");
@@ -277,7 +277,7 @@ export class GridEditor {
     this.rows.forEach((row, r) => {
       const tr = table.createEl("tr");
       const rowHeader = tr.createEl("th", { text: String(r + 1) });
-      if (this.rowHeights[r]) tr.style.height = this.rowHeights[r] + "px";
+      if (this.rowHeights[r]) tr.setCssStyles({ height: this.rowHeights[r] + "px" });
       const rowHandle = rowHeader.createDiv({ cls: "ocsv-row-resize", attr: { title: "Drag to change the row height" } });
       rowHandle.addEventListener("mousedown", (evt: MouseEvent) => {
         evt.stopPropagation();
@@ -626,10 +626,10 @@ export class GridEditor {
     const input = this.inputs[r]?.[c];
     if (!input) return;
     if (this.isWrapped(r, c)) {
-      input.style.height = "auto";
-      input.style.height = input.scrollHeight + "px";
+      input.setCssStyles({ height: "auto" });
+      input.setCssStyles({ height: input.scrollHeight + "px" });
     } else {
-      input.style.height = "";
+      input.setCssStyles({ height: "" });
     }
     this.tds[r]?.[c]?.toggleClass("ocsv-wrap", this.isWrapped(r, c));
   }
@@ -696,14 +696,14 @@ export class GridEditor {
     while (this.rowHeights.length <= r) this.rowHeights.push(null);
     this.rowHeights[r] = px;
     const tr = this.rowHeaders[r]?.parentElement;
-    if (tr) tr.style.height = px + "px";
+    if (tr) tr.setCssStyles({ height: px + "px" });
   }
 
   private setColumnWidth(c: number, px: number): void {
     while (this.colWidths.length <= c) this.colWidths.push(null);
     this.colWidths[c] = px;
     const col = this.container?.querySelectorAll("colgroup col")[c + 1] as HTMLElement | undefined;
-    if (col) col.style.width = `${px}px`;
+    if (col) col.setCssStyles({ width: `${px}px` });
   }
 
   /** Sets the column to fit its longest text (roughly, by character count). */

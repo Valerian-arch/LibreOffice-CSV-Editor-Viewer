@@ -332,11 +332,11 @@ export class OdtView extends FileView {
   private markSentinels(): void {
     this.editor.querySelectorAll<HTMLElement>("[style]").forEach((el) => {
       if (el.style.color === "rgb(1, 2, 3)") {
-        el.style.removeProperty("color");
+        el.setCssStyles({ color: "" });
         el.setAttribute("data-ocsv-nocolor", "");
       }
       if (el.style.backgroundColor === "rgb(3, 2, 1)") {
-        el.style.removeProperty("background-color");
+        el.setCssStyles({ backgroundColor: "" });
         el.setAttribute("data-ocsv-nobg", "");
       }
       if (el.getAttribute("style") === "") el.removeAttribute("style");
@@ -351,13 +351,12 @@ export class OdtView extends FileView {
     const palette = this.contentEl.createDiv({ cls: "ocsv-odt-palette", attr: { "data-title": title } });
     const rootRect = this.contentEl.getBoundingClientRect();
     const rect = anchor.getBoundingClientRect();
-    palette.style.left = `${rect.left - rootRect.left}px`;
-    palette.style.top = `${rect.bottom - rootRect.top + 4}px`;
+    palette.setCssStyles({ left: `${rect.left - rootRect.left}px`, top: `${rect.bottom - rootRect.top + 4}px` });
     palette.createDiv({ cls: "ocsv-odt-palette-title", text: title });
     const swatches = palette.createDiv({ cls: "ocsv-odt-swatches" });
     for (const color of colors) {
       const swatch = swatches.createEl("button", { cls: "ocsv-odt-swatch", attr: { title: color, "aria-label": color } });
-      swatch.style.backgroundColor = color;
+      swatch.setCssStyles({ backgroundColor: color });
       swatch.addEventListener("mousedown", (evt) => evt.preventDefault());
       swatch.addEventListener("click", () => {
         this.closePalette();

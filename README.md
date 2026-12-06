@@ -75,4 +75,4 @@ Then copy `main.js`, `manifest.json` and `styles.css` into the plugin folder as 
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See the `LICENSE` file in this repository.
